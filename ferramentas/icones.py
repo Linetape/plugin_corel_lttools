@@ -429,6 +429,15 @@ def _(d):
     curve(d, (78, 110), (80, 30), (118, 30), (120, 110), c=BLU, w=7)
     node(d, 78, 110); node(d, 120, 110); node(d, 99, 50, c=MAG)
 
+@icon("redesenhar")
+def _(d):
+    # traço torto (cinza) -> traço limpo (azul) com nós
+    pts = [(10, 100), (16, 92), (14, 84), (22, 74), (20, 64), (30, 54), (28, 44), (40, 36), (40, 26)]
+    line(d, pts, c=(150, 150, 160, 255), w=5)
+    arrow(d, 50, 64, 66, 64, c=RED, w=6, h=12)
+    curve(d, (74, 112), (74, 60), (120, 64), (118, 16), c=BLU, w=7)
+    node(d, 74, 112); node(d, 118, 16); node(d, 96, 62, c=MAG)
+
 def salvar(name, f):
     im, d = new()
     f(d)

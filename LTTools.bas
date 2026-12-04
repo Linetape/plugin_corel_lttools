@@ -17,7 +17,7 @@ Attribute VB_Name = "LTTools"
 Option Explicit
 
 Private Const TITULO As String = "LT Tools"
-Public Const LT_VERSAO As String = "2.7"
+Public Const LT_VERSAO As String = "2.8"
 Private Const PI As Double = 3.14159265358979
 Private Const AMOSTRAS As Long = 12      ' pontos por segmento de curva (precisão)
 
@@ -64,6 +64,12 @@ Private nzAreaPecas As Double
 Public gPreview As Boolean, gPrevArq As String, gPrevInfo As String
 
 Public gBarraOK As Boolean           ' ícones da barra já aplicados nesta sessão            ' True = só configurar o padrão (não executa)
+' redesenho (LT_Redesenhar)
+Private rdK() As Long, rdX() As Double, rdY() As Double     ' saída: 0 início, 1 reta, 2 curva
+Private rdX1() As Double, rdY1() As Double, rdX2() As Double, rdY2() As Double
+Private rdN As Long
+Private rdQX() As Double, rdQY() As Double, rdM As Long, rdFech As Boolean   ' pontos do subcaminho
+Private rdTol As Double, rdPasso As Double
 
 ' estilos (rótulos = chaves salvas no registro)
 Private Const CORES As String = "Magenta|Vermelho|Azul|Verde|Preto|Ciano|Amarelo|Laranja|Branco|Cinza"
@@ -175,19 +181,20 @@ End Sub
 
 Public Sub LT_Edicao()
     Select Case AbrirMenu("Edição de objetos", _
-        Array("Vetorizar imagem (alta qualidade)", "Definir tamanho exato", "Distribuir com espaçamento", _
-              "Objetos ao longo da curva", "Trocar objetos pelo modelo", "Espelhar por linha guia", _
-              "Medir ângulo da linha", "Arredondar cantos", "Separar curvas mantendo furos"), _
-        Array("vetorizar", "tamanho", "distribuir", "aolongo", "trocar", "espelhar", "angulo", "arredondar", "separar"))
-        Case 1: LT_Vetorizar
-        Case 2: LT_DefinirTamanho
-        Case 3: LT_DistribuirEspaco
-        Case 4: LT_ObjetosAoLongoCurva
-        Case 5: LT_TrocarObjetos
-        Case 6: LT_EspelharPorLinha
-        Case 7: LT_AnguloLinha
-        Case 8: LT_ArredondarCantos
-        Case 9: LT_SepararInteligente
+        Array("Redesenhar com alta qualidade", "Vetorizar imagem (alta qualidade)", "Definir tamanho exato", _
+              "Distribuir com espaçamento", "Objetos ao longo da curva", "Trocar objetos pelo modelo", _
+              "Espelhar por linha guia", "Medir ângulo da linha", "Arredondar cantos", "Separar curvas mantendo furos"), _
+        Array("redesenhar", "vetorizar", "tamanho", "distribuir", "aolongo", "trocar", "espelhar", "angulo", "arredondar", "separar"))
+        Case 1: LT_Redesenhar
+        Case 2: LT_Vetorizar
+        Case 3: LT_DefinirTamanho
+        Case 4: LT_DistribuirEspaco
+        Case 5: LT_ObjetosAoLongoCurva
+        Case 6: LT_TrocarObjetos
+        Case 7: LT_EspelharPorLinha
+        Case 8: LT_AnguloLinha
+        Case 9: LT_ArredondarCantos
+        Case 10: LT_SepararInteligente
     End Select
 End Sub
 
@@ -3690,9 +3697,18 @@ Public Sub LT_Vetorizar()
                 GoTo Proxima
             End If
         End If
-        curvas = curvas + ts.CurveCount
-        nos = nos + ts.NodeCount
-        Set res = ts.Finish
+        Set res = ts.Finish                 ' (ler contagens antes do Finish pode perder cores)
+        If Not res Is Nothing Then
+            Dim fv As New Collection, q As Shape
+            For Each q In res
+                If q.Type = cdrGroupShape Then ColetarFolhas q.Shapes.All, fv Else fv.Add q
+            Next
+            For Each q In fv
+                curvas = curvas + 1
+                nos = nos + ContarNos(q)
+            Next
+            Set fv = Nothing
+        End If
         If Not alvo Is s Then alvo.Delete
         ' 3) só contornos para corte
         If CLng(DV(12)) = 2 And Not res Is Nothing Then
@@ -3756,4 +3772,903 @@ Private Sub ParaCorte(s As Shape)
         s.Fill.ApplyNoFill
         Estilo s, "corte"
     End If
+End Sub
+'==============================================================================
+'  REDESENHAR COM ALTA QUALIDADE
+'  Imagem: amplia, vetoriza (PowerTRACE) e redesenha. Vetor: redesenha limpo.
+'  Redesenho: acha cantos, troca trechos por retas (alinhando H/V), arcos e
+'  círculos perfeitos e curvas Bézier suaves com poucos nós.
+'==============================================================================
+Public Sub LT_Redesenhar()
+    Dim col As New Collection, imgs As New Collection, vets As New Collection
+    Dim s As Shape, alvo As Shape, ts As Object, res As Object, r As Shape
+    Dim modo As Long, fator As Long, tipo As Long, w As Long, h As Long, k As Long
+    Dim nAntes As Long, nDepois As Long, nFormas As Long, msg As String, tolPx As Double, fl As Collection
+    If Not TemSelecao() Then Exit Sub
+    If Not gConfig Then
+        ColetarFolhas ActiveSelectionRange, col
+        For Each s In col
+            If s.Type = cdrBitmapShape Then imgs.Add s Else vets.Add s
+        Next
+    End If
+    DlgNovo "Redesenhar com alta qualidade", "Imagem: amplia, vetoriza e redesenha. Vetor: refaz com retas, arcos e curvas limpas e poucos nós."
+    DlgLista "O que fazer", "Redesenhar (imagem ou vetor)|Só melhorar a imagem (ampliar)", 1
+    DlgLista "Qualidade das curvas", "Fiel ao original|Equilibrado|Bem suave", 2
+    DlgNum "Tolerância (mm, 0 = automático)", 0
+    DlgNum "Ângulo mínimo de canto (°)", 40
+    DlgSim "Endireitar retas", 1
+    DlgNum "Alinhar retas quase H/V (°, 0 = não)", 3
+    DlgSim "Arcos e círculos perfeitos", 1
+    DlgLista "Imagem: tipo", "Logotipo / letreiro|Peça técnica (preto e branco)|Desenho / ilustração|Foto", 1
+    DlgLista "Imagem: ampliar antes", "Não ampliar|2x|3x|4x", 3
+    DlgLista "Original", "Substituir|Manter ao lado|Manter por baixo", 1
+    DlgLista "Estilo do resultado", "Manter as cores|Só contornos para corte", 1
+    If Not DlgMostrar() Then Exit Sub
+    modo = CLng(DV(1))
+    fator = CLng(DV(9)): If fator < 1 Then fator = 1
+    Select Case CLng(DV(8))
+        Case 2: tipo = cdrTraceLineArt
+        Case 3: tipo = cdrTraceClipart
+        Case 4: tipo = cdrTraceHighQualityImage
+        Case Else: tipo = cdrTraceDetailedLogo
+    End Select
+
+    If Not Iniciar("Redesenhar com alta qualidade") Then Exit Sub
+    On Error GoTo Erro
+
+    ' ---- imagens ----
+    For k = 1 To imgs.Count
+        Set s = imgs(k)
+        If fator > 1 Then
+            w = s.Bitmap.SizeWidth * fator: h = s.Bitmap.SizeHeight * fator
+            Do While (w > 8000 Or h > 8000) And fator > 1
+                fator = fator - 1
+                w = s.Bitmap.SizeWidth * fator: h = s.Bitmap.SizeHeight * fator
+            Loop
+        End If
+        If modo = 2 Then
+            ' só melhorar: amplia com suavização (em uma cópia, se for manter o original)
+            If fator > 1 Then
+                Set alvo = OriginalConforme(s, CLng(DV(10)))
+                alvo.Bitmap.Resample w, h, True, s.Bitmap.ResolutionX * fator, s.Bitmap.ResolutionY * fator
+                nFormas = nFormas + 1
+            End If
+        Else
+            Optimization = False
+            Set alvo = s.Duplicate(0, 0)
+            If fator > 1 Then alvo.Bitmap.Resample w, h, True, s.Bitmap.ResolutionX * fator, s.Bitmap.ResolutionY * fator
+            tolPx = (s.SizeWidth / alvo.Bitmap.SizeWidth)          ' tamanho do pixel (mm) da cópia
+            Set ts = alvo.Bitmap.Trace(tipo)
+            AjustarFaixa ts, "DetailLevel", 100, 1
+            AjustarFaixa ts, "Smoothing", 10, 0
+            AjustarFaixa ts, "CornerSmoothness", 0, 0
+            ts.RemoveBackground = True
+            ts.MergeAdjacentObjects = True
+            ts.RemoveOverlap = True
+            ts.GroupObjectsByColor = True
+            ts.DeleteOriginalObject = False
+            ' (não ler CurveCount/NodeCount antes do Finish: o PowerTRACE pode perder cores)
+            Set res = ts.Finish
+            Set fl = New Collection
+            If Not res Is Nothing Then
+                For Each r In res
+                    If r.Type = cdrGroupShape Then ColetarFolhas r.Shapes.All, fl Else fl.Add r
+                Next
+            End If
+            alvo.Delete
+            Optimization = True
+            For Each r In fl
+                nAntes = nAntes + ContarNos(r)
+                nDepois = nDepois + RedesenharForma(r, tolPx * 1.2)
+                nFormas = nFormas + 1
+            Next
+            Set fl = Nothing
+            Select Case CLng(DV(10))
+                Case 1: s.Delete
+                Case 2: If Not res Is Nothing Then res.Move s.SizeWidth + 10, 0
+            End Select
+        End If
+    Next
+
+    ' ---- vetores ----
+    If modo = 1 Then
+        For Each s In vets
+            If TemCurva(s) Then
+                nAntes = nAntes + ContarNos(s)
+                Set alvo = OriginalConforme(s, CLng(DV(10)))
+                If alvo.Type <> cdrCurveShape Then alvo.ConvertToCurves
+                nDepois = nDepois + RedesenharForma(alvo, 0)
+                nFormas = nFormas + 1
+            End If
+        Next
+    End If
+
+    Finalizar
+    If nFormas = 0 Then
+        MsgBox "Nada para redesenhar na seleção." & vbCr & "Selecione uma imagem ou curvas/textos.", vbExclamation, TITULO
+    ElseIf modo = 2 Then
+        MsgBox "Imagem ampliada " & fator & "x.", vbInformation, TITULO
+    Else
+        msg = "Redesenhado: " & nFormas & " objeto(s)."
+        If nAntes > 0 Then msg = msg & vbCr & "Nós: " & nAntes & " -> " & nDepois & "."
+        MsgBox msg, vbInformation, TITULO
+    End If
+    Exit Sub
+Erro:
+    Falha
+End Sub
+
+' devolve o objeto a ser alterado conforme a opção "Original"
+Private Function OriginalConforme(s As Shape, ByVal op As Long) As Shape
+    Dim d As Shape
+    Select Case op
+        Case 2
+            Set d = s.Duplicate(s.SizeWidth + 10, 0)
+            Set OriginalConforme = d
+        Case 3
+            Set d = s.Duplicate(0, 0)
+            Set OriginalConforme = d
+        Case Else
+            Set OriginalConforme = s
+    End Select
+End Function
+
+Private Function TemCurva(s As Shape) As Boolean
+    Dim c As Object
+    On Error Resume Next
+    Set c = s.DisplayCurve
+    TemCurva = Not c Is Nothing
+End Function
+
+Private Function ContarNos(s As Shape) As Long
+    Dim c As Object
+    On Error Resume Next
+    Set c = s.DisplayCurve
+    If Not c Is Nothing Then ContarNos = c.Nodes.Count
+End Function
+
+' redesenha todos os subcaminhos de uma curva; devolve o nº de nós novos
+Private Function RedesenharForma(s As Shape, ByVal tolMin As Double) As Long
+    Dim px() As Variant, py() As Variant, fc() As Boolean, n As Long, i As Long, j As Long
+    Dim crv As Object, sp As Object, xs() As Double, ys() As Double, cnt As Long
+    Dim x As Double, y As Double, w As Double, h As Double, diag As Double, tol As Double
+    Dim fat As Double
+    n = Poligonos(s, px, py, fc)
+    If n = 0 Then Exit Function
+    s.GetSize w, h
+    diag = Sqr(w * w + h * h)
+    If diag <= 0 Then Exit Function
+    Select Case CLng(DV(2))
+        Case 1: fat = 0.5
+        Case 3: fat = 2
+        Case Else: fat = 1
+    End Select
+    tol = DV(3)
+    If tol <= 0 Then tol = 0.0025 * diag
+    tol = tol * IIf(DV(3) > 0, 1, fat)
+    If tol < tolMin Then tol = tolMin
+    If tol < 0.005 Then tol = 0.005
+    Set crv = ActiveDocument.CreateCurve
+    For i = 1 To n
+        xs = px(i): ys = py(i)
+        cnt = UBound(xs) + 1
+        If cnt >= 3 Then
+            rdN = 0
+            If Not RdSubcaminho(xs, ys, cnt, fc(i), tol, diag) Then
+                ' não deu: mantém o original como polilinha
+                rdN = 0
+                RdAdd 0, xs(0), ys(0), 0, 0, 0, 0
+                For j = 1 To cnt - 1
+                    RdAdd 1, xs(j), ys(j), 0, 0, 0, 0
+                Next
+            End If
+            Set sp = crv.CreateSubPath(rdX(1), rdY(1))
+            For j = 2 To rdN
+                If rdK(j) = 1 Then
+                    sp.AppendLineSegment rdX(j), rdY(j)
+                Else
+                    sp.AppendCurveSegment2 rdX(j), rdY(j), rdX1(j), rdY1(j), rdX2(j), rdY2(j)
+                End If
+            Next
+            If fc(i) Then sp.Closed = True
+            RedesenharForma = RedesenharForma + rdN - IIf(fc(i), 1, 0)
+        End If
+    Next
+    If crv.SubPaths.Count > 0 Then
+        s.Curve.CopyAssign crv
+        If CLng(DV(11)) = 2 Then
+            s.Fill.ApplyNoFill
+            Estilo s, "corte"
+        End If
+    End If
+End Function
+
+Private Sub RdAdd(ByVal k As Long, ByVal x As Double, ByVal y As Double, _
+                  ByVal x1 As Double, ByVal y1 As Double, ByVal x2 As Double, ByVal y2 As Double)
+    rdN = rdN + 1
+    If rdN = 1 Then
+        ReDim rdK(1 To 64): ReDim rdX(1 To 64): ReDim rdY(1 To 64)
+        ReDim rdX1(1 To 64): ReDim rdY1(1 To 64): ReDim rdX2(1 To 64): ReDim rdY2(1 To 64)
+    ElseIf rdN > UBound(rdK) Then
+        ReDim Preserve rdK(1 To rdN * 2): ReDim Preserve rdX(1 To rdN * 2): ReDim Preserve rdY(1 To rdN * 2)
+        ReDim Preserve rdX1(1 To rdN * 2): ReDim Preserve rdY1(1 To rdN * 2)
+        ReDim Preserve rdX2(1 To rdN * 2): ReDim Preserve rdY2(1 To rdN * 2)
+    End If
+    rdK(rdN) = k: rdX(rdN) = x: rdY(rdN) = y
+    rdX1(rdN) = x1: rdY1(rdN) = y1: rdX2(rdN) = x2: rdY2(rdN) = y2
+End Sub
+
+'------------------------------------------------------------------------------
+' geometria básica
+'------------------------------------------------------------------------------
+Private Function RdDist(ByVal ax As Double, ByVal ay As Double, ByVal bx As Double, ByVal by As Double) As Double
+    RdDist = Sqr((ax - bx) ^ 2 + (ay - by) ^ 2)
+End Function
+
+Private Function RdAcos(ByVal c As Double) As Double
+    If c >= 1 Then RdAcos = 0: Exit Function
+    If c <= -1 Then RdAcos = PI: Exit Function
+    RdAcos = Atn(-c / Sqr(1 - c * c)) + PI / 2
+End Function
+
+Private Function RdAtan2(ByVal y As Double, ByVal x As Double) As Double
+    If x > 0 Then
+        RdAtan2 = Atn(y / x)
+    ElseIf x < 0 Then
+        RdAtan2 = Atn(y / x) + IIf(y >= 0, PI, -PI)
+    Else
+        RdAtan2 = IIf(y > 0, PI / 2, IIf(y < 0, -PI / 2, 0))
+    End If
+End Function
+
+' giro (graus) no ponto b
+Private Function RdGiro(ByVal ax As Double, ByVal ay As Double, ByVal bx As Double, ByVal by As Double, _
+                        ByVal cx As Double, ByVal cy As Double) As Double
+    Dim v1x As Double, v1y As Double, v2x As Double, v2y As Double, l1 As Double, l2 As Double
+    v1x = bx - ax: v1y = by - ay: v2x = cx - bx: v2y = cy - by
+    l1 = Sqr(v1x * v1x + v1y * v1y): l2 = Sqr(v2x * v2x + v2y * v2y)
+    If l1 = 0 Or l2 = 0 Then Exit Function
+    RdGiro = RdAcos((v1x * v2x + v1y * v2y) / (l1 * l2)) * 180 / PI
+End Function
+
+Private Function RdSegDist(ByVal px As Double, ByVal py As Double, ByVal ax As Double, ByVal ay As Double, _
+                           ByVal bx As Double, ByVal by As Double) As Double
+    Dim vx As Double, vy As Double, L2 As Double, t As Double
+    vx = bx - ax: vy = by - ay: L2 = vx * vx + vy * vy
+    If L2 = 0 Then RdSegDist = RdDist(px, py, ax, ay): Exit Function
+    t = ((px - ax) * vx + (py - ay) * vy) / L2
+    If t < 0 Then t = 0
+    If t > 1 Then t = 1
+    RdSegDist = Sqr((px - ax - t * vx) ^ 2 + (py - ay - t * vy) ^ 2)
+End Function
+
+' reta por mínimos quadrados nos pontos a..b de (x,y); devolve o maior desvio
+Private Function RdFitLinha(x() As Double, y() As Double, ByVal a As Long, ByVal b As Long, _
+                            mx As Double, my As Double, dx As Double, dy As Double) As Double
+    Dim i As Long, n As Long, sxx As Double, syy As Double, sxy As Double, ang As Double, e As Double, m As Double
+    n = b - a + 1
+    mx = 0: my = 0
+    For i = a To b: mx = mx + x(i): my = my + y(i): Next
+    mx = mx / n: my = my / n
+    For i = a To b
+        sxx = sxx + (x(i) - mx) ^ 2: syy = syy + (y(i) - my) ^ 2: sxy = sxy + (x(i) - mx) * (y(i) - my)
+    Next
+    ang = 0.5 * RdAtan2(2 * sxy, sxx - syy)
+    dx = Cos(ang): dy = Sin(ang)
+    If (x(b) - x(a)) * dx + (y(b) - y(a)) * dy < 0 Then dx = -dx: dy = -dy
+    For i = a To b
+        e = Abs(-(x(i) - mx) * dy + (y(i) - my) * dx)
+        If e > m Then m = e
+    Next
+    RdFitLinha = m
+End Function
+
+' círculo (Kasa) nos pontos a..b; devolve o maior desvio (1E+18 se falhar)
+Private Function RdFitCirculo(x() As Double, y() As Double, ByVal a As Long, ByVal b As Long, _
+                              cx As Double, cy As Double, r As Double) As Double
+    Dim i As Long, n As Long, mx As Double, my As Double, u As Double, v As Double
+    Dim suu As Double, suv As Double, svv As Double, suuu As Double, svvv As Double, suvv As Double, svuu As Double
+    Dim det As Double, b1 As Double, b2 As Double, uc As Double, vc As Double, e As Double, m As Double
+    RdFitCirculo = 1E+18
+    n = b - a + 1
+    If n < 3 Then Exit Function
+    For i = a To b: mx = mx + x(i): my = my + y(i): Next
+    mx = mx / n: my = my / n
+    For i = a To b
+        u = x(i) - mx: v = y(i) - my
+        suu = suu + u * u: suv = suv + u * v: svv = svv + v * v
+        suuu = suuu + u * u * u: svvv = svvv + v * v * v: suvv = suvv + u * v * v: svuu = svuu + v * u * u
+    Next
+    det = suu * svv - suv * suv
+    If Abs(det) < 1E-12 Then Exit Function
+    b1 = 0.5 * (suuu + suvv): b2 = 0.5 * (svvv + svuu)
+    uc = (b1 * svv - b2 * suv) / det: vc = (suu * b2 - suv * b1) / det
+    cx = uc + mx: cy = vc + my
+    r = Sqr(uc * uc + vc * vc + (suu + svv) / n)
+    For i = a To b
+        e = Abs(Sqr((x(i) - cx) ^ 2 + (y(i) - cy) ^ 2) - r)
+        If e > m Then m = e
+    Next
+    RdFitCirculo = m
+End Function
+
+'------------------------------------------------------------------------------
+' redesenho de um subcaminho (resultado em rdK/rdX...)
+'------------------------------------------------------------------------------
+Private Function RdSubcaminho(ix() As Double, iy() As Double, ByVal n0 As Long, ByVal fech As Boolean, _
+                              ByVal tol As Double, ByVal diag As Double) As Boolean
+    Dim px() As Double, py() As Double, n As Long, i As Long, j As Long, k As Long, it As Long
+    Dim per As Double, passo As Double, cx As Double, cy As Double, r As Double, e As Double
+    Dim G() As Double, cant() As Boolean, nc As Long, r0 As Long, gv As Double, maior As Boolean
+    Dim mx As Double, my As Double, dm As Double, d As Double, cq() As Boolean
+    Dim angC As Double, snap As Double, retas As Boolean, arcos As Boolean
+    angC = DV(4): If angC <= 0 Then angC = 40
+    snap = DV(6): retas = (DV(5) <> 0): arcos = (DV(7) <> 0)
+
+    ' 1) reamostra com passo tol/2 (máx. ~6000 pontos)
+    For i = 1 To n0 - 1: per = per + RdDist(ix(i - 1), iy(i - 1), ix(i), iy(i)): Next
+    If fech Then per = per + RdDist(ix(n0 - 1), iy(n0 - 1), ix(0), iy(0))
+    passo = tol / 2
+    If per / passo > 6000 Then passo = per / 6000
+    If per / passo < 8 Then Exit Function
+    rdTol = tol: rdPasso = passo
+    n = RdReamostrar(ix, iy, n0, fech, passo, px, py)
+    If n < 6 Then Exit Function
+    For it = 1 To 8: RdSuavizar px, py, n, fech: Next
+
+    ' 2) círculo inteiro
+    If fech And arcos Then
+        e = RdFitCirculo(px, py, 0, n - 1, cx, cy, r)
+        If e < tol * 1.2 Then
+            rdN = 0
+            RdArco cx, cy, r, 0, 2 * PI, True
+            RdSubcaminho = True
+            Exit Function
+        End If
+    End If
+
+    ' 3) cantos: máximo local do giro, que não cresce ao olhar mais longe
+    k = CLng(3 * tol / passo): If k < 2 Then k = 2
+    If k > n \ 4 Then k = n \ 4
+    If k < 1 Then k = 1
+    ReDim G(0 To n - 1): ReDim cant(0 To n - 1)
+    For i = 0 To n - 1: G(i) = RdGiroIdx(px, py, n, fech, i, k): Next
+    For i = 0 To n - 1
+        gv = G(i)
+        If gv > angC Then
+            If fech Or (i >= k And i <= n - 1 - k) Then
+                maior = True
+                For j = 1 To k
+                    If G(RdIdx(i - j, n, fech)) > gv Or G(RdIdx(i + j, n, fech)) > gv Then maior = False: Exit For
+                Next
+                If maior Then
+                    If G(RdIdx(i - 1, n, fech)) = gv And i > 0 Then maior = False
+                End If
+                If maior Then
+                    If RdGiroIdx(px, py, n, fech, i, 2 * k) < 1.45 * gv Then cant(i) = True: nc = nc + 1
+                End If
+            End If
+        End If
+    Next
+
+    ' 4) monta a sequência Q (fechado: começa num canto, ou no ponto mais longe do centro)
+    If fech Then
+        r0 = -1
+        For i = 0 To n - 1
+            If cant(i) Then r0 = i: Exit For
+        Next
+        If r0 < 0 Then
+            For i = 0 To n - 1: mx = mx + px(i): my = my + py(i): Next
+            mx = mx / n: my = my / n: dm = -1
+            For i = 0 To n - 1
+                d = (px(i) - mx) ^ 2 + (py(i) - my) ^ 2
+                If d > dm Then dm = d: r0 = i
+            Next
+        End If
+        rdM = n + 1
+        ReDim rdQX(0 To n): ReDim rdQY(0 To n)
+        ReDim cq(0 To n)
+        For i = 0 To n - 1
+            rdQX(i) = px((i + r0) Mod n): rdQY(i) = py((i + r0) Mod n): cq(i) = cant((i + r0) Mod n)
+        Next
+        rdQX(n) = rdQX(0): rdQY(n) = rdQY(0)
+    Else
+        rdM = n
+        ReDim rdQX(0 To n - 1): ReDim rdQY(0 To n - 1): ReDim cq(0 To n - 1)
+        For i = 0 To n - 1: rdQX(i) = px(i): rdQY(i) = py(i): cq(i) = cant(i): Next
+    End If
+    rdFech = fech
+
+    ' 5) peças (retas / curvas) trecho a trecho
+    Dim pT() As Long, pA() As Long, pB() As Long, pC() As Boolean, np As Long
+    Dim lx() As Double, ly() As Double, ldx() As Double, ldy() As Double
+    ReDim pT(1 To 16): ReDim pA(1 To 16): ReDim pB(1 To 16): ReDim pC(1 To 16)
+    Dim a As Long, b As Long, semCanto As Boolean
+    semCanto = fech And (nc = 0)
+    a = 0
+    For i = 1 To rdM - 1
+        If cq(i) Or i = rdM - 1 Then
+            b = i
+            RdPecasTrecho a, b, retas, tol, pT, pA, pB, pC, np
+            pC(np) = True                      ' canto no fim do trecho
+            a = i
+        End If
+    Next
+    If semCanto Then pC(np) = False
+    If np = 0 Then Exit Function
+
+    ' 6) retas ajustadas (com alinhamento H/V)
+    ReDim lx(1 To np): ReDim ly(1 To np): ReDim ldx(1 To np): ReDim ldy(1 To np)
+    Dim ap As Long, aa As Long, bb As Long, ang As Double
+    ap = CLng(2.5 * tol / passo): If ap < 1 Then ap = 1
+    For i = 1 To np
+        If pT(i) = 1 Then
+            aa = pA(i): bb = pB(i)
+            If bb - aa - 2 * ap >= 4 Then aa = aa + ap: bb = bb - ap
+            RdFitLinha rdQX, rdQY, aa, bb, lx(i), ly(i), ldx(i), ldy(i)
+            If snap > 0 Then
+                ang = RdAtan2(ldy(i), ldx(i)) * 180 / PI
+                For j = -2 To 2
+                    If Abs(ang - j * 90) <= snap Then
+                        ldx(i) = Round(Cos(j * PI / 2)): ldy(i) = Round(Sin(j * PI / 2))
+                    End If
+                Next
+            End If
+        End If
+    Next
+
+    ' 7) nós entre peças
+    Dim nx() As Double, ny() As Double, tot As Long, ib As Long, qx As Double, qy As Double
+    ReDim nx(0 To np): ReDim ny(0 To np)
+    tot = IIf(fech, np, np - 1)
+    For i = 1 To tot
+        ib = IIf(i = np, 1, i + 1)
+        qx = rdQX(pB(i)): qy = rdQY(pB(i))
+        If pT(i) = 1 And pT(ib) = 1 Then
+            If RdInterLinhas(lx(i), ly(i), ldx(i), ldy(i), lx(ib), ly(ib), ldx(ib), ldy(ib), cx, cy) Then
+                If RdDist(cx, cy, qx, qy) < 6 * tol Then
+                    qx = cx: qy = cy
+                Else
+                    RdProj lx(i), ly(i), ldx(i), ldy(i), qx, qy
+                End If
+            Else
+                RdProj lx(i), ly(i), ldx(i), ldy(i), qx, qy
+            End If
+        ElseIf pT(i) = 1 Then
+            RdProj lx(i), ly(i), ldx(i), ldy(i), qx, qy
+        ElseIf pT(ib) = 1 Then
+            RdProj lx(ib), ly(ib), ldx(ib), ldy(ib), qx, qy
+        End If
+        nx(i) = qx: ny(i) = qy
+    Next
+    If fech Then
+        nx(0) = nx(np): ny(0) = ny(np)
+    Else
+        nx(0) = rdQX(0): ny(0) = rdQY(0)
+        If pT(1) = 1 Then RdProj lx(1), ly(1), ldx(1), ldy(1), nx(0), ny(0)
+        nx(np) = rdQX(rdM - 1): ny(np) = rdQY(rdM - 1)
+        If pT(np) = 1 Then RdProj lx(np), ly(np), ldx(np), ldy(np), nx(np), ny(np)
+    End If
+
+    ' 8) gera os segmentos
+    rdN = 0
+    RdAdd 0, nx(0), ny(0), 0, 0, 0, 0
+    Dim kk As Long, t1x As Double, t1y As Double, t2x As Double, t2y As Double
+    Dim cIni As Boolean, cFim As Boolean, ip As Long, inx As Long, temAnt As Boolean, temProx As Boolean
+    kk = CLng(2 * tol / passo): If kk < 2 Then kk = 2
+    For i = 1 To np
+        If pT(i) = 1 Then
+            RdAdd 1, nx(i), ny(i), 0, 0, 0, 0
+        Else
+            temAnt = fech Or i > 1: temProx = fech Or i < np
+            ip = IIf(i = 1, np, i - 1): inx = IIf(i = np, 1, i + 1)
+            cIni = True: cFim = True
+            If temAnt Then cIni = pC(ip)
+            If temProx Then cFim = pC(i)
+            ' tangentes nas pontas
+            RdTangente pA(i), IIf(pA(i) + kk < pB(i), pA(i) + kk, pB(i)), t1x, t1y
+            RdTangente IIf(pB(i) - kk > pA(i), pB(i) - kk, pA(i)), pB(i), t2x, t2y
+            If Not cIni Then
+                If pT(ip) = 1 Then
+                    t1x = ldx(ip): t1y = ldy(ip)
+                Else
+                    RdTangenteQ pA(i) - kk, pA(i) + kk, t1x, t1y
+                End If
+            End If
+            If Not cFim Then
+                If pT(inx) = 1 Then
+                    t2x = ldx(inx): t2y = ldy(inx)
+                Else
+                    RdTangenteQ pB(i) - kk, pB(i) + kk, t2x, t2y
+                End If
+            End If
+            RdCurvaPeca pA(i), pB(i), nx(i - 1), ny(i - 1), nx(i), ny(i), t1x, t1y, t2x, t2y, arcos, diag, _
+                        (Not cIni) And temAnt, (Not cFim) And temProx
+        End If
+    Next
+    RdSubcaminho = True
+End Function
+
+Private Function RdIdx(ByVal i As Long, ByVal n As Long, ByVal fech As Boolean) As Long
+    If fech Then
+        RdIdx = ((i Mod n) + n) Mod n
+    Else
+        If i < 0 Then i = 0
+        If i > n - 1 Then i = n - 1
+        RdIdx = i
+    End If
+End Function
+
+Private Function RdGiroIdx(px() As Double, py() As Double, ByVal n As Long, ByVal fech As Boolean, _
+                           ByVal i As Long, ByVal k As Long) As Double
+    Dim a As Long, c As Long
+    If Not fech Then
+        If i - k < 0 Or i + k > n - 1 Then Exit Function
+    End If
+    a = RdIdx(i - k, n, fech): c = RdIdx(i + k, n, fech)
+    RdGiroIdx = RdGiro(px(a), py(a), px(i), py(i), px(c), py(c))
+End Function
+
+Private Function RdReamostrar(ix() As Double, iy() As Double, ByVal n0 As Long, ByVal fech As Boolean, _
+                              ByVal passo As Double, ox() As Double, oy() As Double) As Long
+    Dim i As Long, m As Long, ax As Double, ay As Double, bx As Double, by As Double
+    Dim L As Double, pos As Double, need As Double, tot As Long
+    ReDim ox(0 To 255): ReDim oy(0 To 255)
+    ox(0) = ix(0): oy(0) = iy(0): m = 1
+    need = passo
+    tot = IIf(fech, n0, n0 - 1)
+    For i = 1 To tot
+        ax = ix(i - 1): ay = iy(i - 1)
+        bx = ix(i Mod n0): by = iy(i Mod n0)
+        L = RdDist(ax, ay, bx, by)
+        pos = 0
+        Do While L - pos >= need
+            pos = pos + need
+            If m > UBound(ox) Then ReDim Preserve ox(0 To m * 2): ReDim Preserve oy(0 To m * 2)
+            ox(m) = ax + (bx - ax) * pos / L: oy(m) = ay + (by - ay) * pos / L: m = m + 1
+            need = passo
+        Loop
+        need = need - (L - pos)
+    Next
+    If fech Then
+        If m > 1 Then
+            If RdDist(ox(m - 1), oy(m - 1), ox(0), oy(0)) < passo * 0.5 Then m = m - 1
+        End If
+    Else
+        If RdDist(ox(m - 1), oy(m - 1), ix(n0 - 1), iy(n0 - 1)) > passo * 0.3 Then
+            If m > UBound(ox) Then ReDim Preserve ox(0 To m): ReDim Preserve oy(0 To m)
+            m = m + 1
+        End If
+        ox(m - 1) = ix(n0 - 1): oy(m - 1) = iy(n0 - 1)
+    End If
+    ReDim Preserve ox(0 To m - 1): ReDim Preserve oy(0 To m - 1)
+    RdReamostrar = m
+End Function
+
+Private Sub RdSuavizar(x() As Double, y() As Double, ByVal n As Long, ByVal fech As Boolean)
+    Dim qx() As Double, qy() As Double, i As Long, a As Long, c As Long
+    qx = x: qy = y
+    For i = 0 To n - 1
+        If Not fech And (i = 0 Or i = n - 1) Then
+            qx(i) = x(i): qy(i) = y(i)
+        Else
+            a = RdIdx(i - 1, n, fech): c = RdIdx(i + 1, n, fech)
+            qx(i) = (x(a) + 2 * x(i) + x(c)) / 4: qy(i) = (y(a) + 2 * y(i) + y(c)) / 4
+        End If
+    Next
+    x = qx: y = qy
+End Sub
+
+' Douglas-Peucker (marca vértices) em rdQ, de a até b
+Private Sub RdDP(ByVal a0 As Long, ByVal b0 As Long, ByVal tol As Double, keep() As Boolean)
+    Dim stA() As Long, stB() As Long, ns As Long, a As Long, b As Long, i As Long, im As Long
+    Dim dm As Double, d As Double
+    ReDim stA(1 To 64): ReDim stB(1 To 64)
+    ns = 1: stA(1) = a0: stB(1) = b0
+    Do While ns > 0
+        a = stA(ns): b = stB(ns): ns = ns - 1
+        dm = -1: im = -1
+        For i = a + 1 To b - 1
+            d = RdSegDist(rdQX(i), rdQY(i), rdQX(a), rdQY(a), rdQX(b), rdQY(b))
+            If d > dm Then dm = d: im = i
+        Next
+        If dm > tol Then
+            keep(im) = True
+            If ns + 2 > UBound(stA) Then ReDim Preserve stA(1 To ns * 2 + 4): ReDim Preserve stB(1 To ns * 2 + 4)
+            ns = ns + 1: stA(ns) = a: stB(ns) = im
+            ns = ns + 1: stA(ns) = im: stB(ns) = b
+        End If
+    Loop
+End Sub
+
+' divide o trecho a..b (entre cantos) em retas e curvas
+Private Sub RdPecasTrecho(ByVal a As Long, ByVal b As Long, ByVal retas As Boolean, ByVal tol As Double, _
+                          pT() As Long, pA() As Long, pB() As Long, pC() As Boolean, np As Long)
+    Dim keep() As Boolean, vv() As Long, nv As Long, i As Long, cur As Long
+    Dim mA() As Long, mB() As Long, nm As Long, t As Long
+    If retas And b - a >= 4 Then
+        ReDim keep(a To b): keep(a) = True: keep(b) = True
+        RdDP a, b, tol, keep
+        ReDim vv(1 To b - a + 1)
+        For i = a To b
+            If keep(i) Then nv = nv + 1: vv(nv) = i
+        Next
+        ReDim mA(1 To nv): ReDim mB(1 To nv)
+        For t = 1 To nv - 1
+            If RdEhReta(vv(t), vv(t + 1), tol) Then
+                If nm > 0 Then
+                    If mB(nm) = vv(t) Then
+                        If RdEhReta(mA(nm), vv(t + 1), tol) Then mB(nm) = vv(t + 1): GoTo Prox
+                    End If
+                End If
+                nm = nm + 1: mA(nm) = vv(t): mB(nm) = vv(t + 1)
+            End If
+Prox:
+        Next
+    End If
+    cur = a
+    For t = 1 To nm
+        If mA(t) > cur Then RdNovaPeca 2, cur, mA(t), pT, pA, pB, pC, np
+        RdNovaPeca 1, mA(t), mB(t), pT, pA, pB, pC, np
+        cur = mB(t)
+    Next
+    If cur < b Then RdNovaPeca 2, cur, b, pT, pA, pB, pC, np
+End Sub
+
+Private Sub RdNovaPeca(ByVal tp As Long, ByVal a As Long, ByVal b As Long, _
+                       pT() As Long, pA() As Long, pB() As Long, pC() As Boolean, np As Long)
+    np = np + 1
+    If np > UBound(pT) Then
+        ReDim Preserve pT(1 To np * 2): ReDim Preserve pA(1 To np * 2)
+        ReDim Preserve pB(1 To np * 2): ReDim Preserve pC(1 To np * 2)
+    End If
+    pT(np) = tp: pA(np) = a: pB(np) = b: pC(np) = False
+End Sub
+
+Private Function RdEhReta(ByVal j0 As Long, ByVal j1 As Long, ByVal tol As Double) As Boolean
+    Dim a As Long, b As Long, ap As Long, mx As Double, my As Double, dx As Double, dy As Double
+    Dim e As Double, ec As Double, cx As Double, cy As Double, r As Double, L As Double
+    If RdDist(rdQX(j0), rdQY(j0), rdQX(j1), rdQY(j1)) < 6 * tol Then Exit Function
+    ap = CLng(2.5 * tol / rdPasso): If ap < 1 Then ap = 1
+    a = j0 + ap: b = j1 - ap
+    If b - a < 3 Then a = j0: b = j1
+    e = RdFitLinha(rdQX, rdQY, a, b, mx, my, dx, dy)
+    If e > 0.45 * tol Then Exit Function
+    ec = RdFitCirculo(rdQX, rdQY, a, b, cx, cy, r)
+    If ec < 1E+17 Then
+        ' o arco encaixa bem melhor que a reta e o raio não é enorme: é curva
+        L = RdDist(rdQX(j0), rdQY(j0), rdQX(j1), rdQY(j1))
+        If e > 0.02 * tol And e > 2.5 * ec And r < 10 * L Then Exit Function
+    End If
+    RdEhReta = True
+End Function
+
+Private Function RdInterLinhas(ByVal x1 As Double, ByVal y1 As Double, ByVal d1x As Double, ByVal d1y As Double, _
+                               ByVal x2 As Double, ByVal y2 As Double, ByVal d2x As Double, ByVal d2y As Double, _
+                               ix As Double, iy As Double) As Boolean
+    Dim den As Double, t As Double
+    den = d1x * d2y - d1y * d2x
+    If Abs(den) < 0.000000001 Then Exit Function
+    t = ((x2 - x1) * d2y - (y2 - y1) * d2x) / den
+    ix = x1 + t * d1x: iy = y1 + t * d1y
+    RdInterLinhas = True
+End Function
+
+Private Sub RdProj(ByVal mx As Double, ByVal my As Double, ByVal dx As Double, ByVal dy As Double, qx As Double, qy As Double)
+    Dim t As Double
+    t = (qx - mx) * dx + (qy - my) * dy
+    qx = mx + t * dx: qy = my + t * dy
+End Sub
+
+Private Sub RdNorm(vx As Double, vy As Double)
+    Dim L As Double
+    L = Sqr(vx * vx + vy * vy)
+    If L > 0 Then vx = vx / L: vy = vy / L
+End Sub
+
+' direção de rdQ(i0) para rdQ(i1)
+Private Sub RdTangente(ByVal i0 As Long, ByVal i1 As Long, tx As Double, ty As Double)
+    tx = rdQX(i1) - rdQX(i0): ty = rdQY(i1) - rdQY(i0)
+    RdNorm tx, ty
+End Sub
+
+' idem, com volta no fechado
+Private Sub RdTangenteQ(ByVal i0 As Long, ByVal i1 As Long, tx As Double, ty As Double)
+    Dim n As Long
+    If rdFech Then
+        n = rdM - 1
+        i0 = ((i0 Mod n) + n) Mod n: i1 = ((i1 Mod n) + n) Mod n
+    Else
+        If i0 < 0 Then i0 = 0
+        If i1 > rdM - 1 Then i1 = rdM - 1
+    End If
+    RdTangente i0, i1, tx, ty
+End Sub
+
+'------------------------------------------------------------------------------
+' curva de uma peça: arco perfeito ou Bézier (Schneider)
+'------------------------------------------------------------------------------
+Private Sub RdCurvaPeca(ByVal a As Long, ByVal b As Long, ByVal s0x As Double, ByVal s0y As Double, _
+                        ByVal s1x As Double, ByVal s1y As Double, ByVal t1x As Double, ByVal t1y As Double, _
+                        ByVal t2x As Double, ByVal t2y As Double, ByVal arcos As Boolean, ByVal diag As Double, _
+                        ByVal chk1 As Boolean, ByVal chk2 As Boolean)
+    Dim x() As Double, y() As Double, n As Long, i As Long
+    Dim cx As Double, cy As Double, r As Double, e As Double, a0 As Double, sw As Double, aa As Double, ap As Double, d As Double
+    n = b - a + 1
+    If n < 3 Then RdAdd 1, s1x, s1y, 0, 0, 0, 0: Exit Sub
+    ReDim x(0 To n - 1): ReDim y(0 To n - 1)
+    For i = 0 To n - 1: x(i) = rdQX(a + i): y(i) = rdQY(a + i): Next
+    x(0) = s0x: y(0) = s0y: x(n - 1) = s1x: y(n - 1) = s1y
+    If arcos And n >= 6 Then
+        e = RdFitCirculo(x, y, 0, n - 1, cx, cy, r)
+        If e <= rdTol And r < diag * 2 Then
+            a0 = RdAtan2(s0y - cy, s0x - cx): ap = a0
+            For i = 1 To n - 1
+                aa = RdAtan2(y(i) - cy, x(i) - cx)
+                d = aa - ap
+                Do While d > PI: d = d - 2 * PI: Loop
+                Do While d < -PI: d = d + 2 * PI: Loop
+                sw = sw + d: ap = aa
+            Next
+            If RdArcoNaPeca(cx, cy, r, a0, sw, s0x, s0y, s1x, s1y, t1x, t1y, t2x, t2y, chk1, chk2) Then Exit Sub
+        End If
+    End If
+    RdFitCubica x, y, 0, n - 1, t1x, t1y, -t2x, -t2y, 0
+End Sub
+
+' arco como Béziers; se a tangente não bater com a reta vizinha, recusa (False)
+Private Function RdArcoNaPeca(ByVal cx As Double, ByVal cy As Double, ByVal r As Double, ByVal a0 As Double, _
+                              ByVal sw As Double, ByVal s0x As Double, ByVal s0y As Double, ByVal s1x As Double, _
+                              ByVal s1y As Double, ByVal t1x As Double, ByVal t1y As Double, _
+                              ByVal t2x As Double, ByVal t2y As Double, ByVal chk1 As Boolean, ByVal chk2 As Boolean) As Boolean
+    Dim ns As Long, d As Double, kf As Double, i As Long, ta As Double, tb As Double
+    Dim p1x As Double, p1y As Double, p2x As Double, p2y As Double, p3x As Double, p3y As Double
+    Dim vx As Double, vy As Double, ex As Double, ey As Double, guarda As Long
+    ns = Int(Abs(sw) / (PI / 2) - 0.000000001) + 1
+    d = sw / ns
+    kf = 4 / 3 * Tan(d / 4)
+    ' confere tangentes nas pontas (direção de avanço do arco)
+    If chk1 Then
+        vx = -Sin(a0) * Sgn(d): vy = Cos(a0) * Sgn(d)
+        If vx * t1x + vy * t1y < Cos(8 * PI / 180) Then Exit Function
+    End If
+    If chk2 Then
+        vx = -Sin(a0 + sw) * Sgn(d): vy = Cos(a0 + sw) * Sgn(d)
+        If vx * t2x + vy * t2y < Cos(8 * PI / 180) Then Exit Function
+    End If
+    guarda = rdN
+    For i = 0 To ns - 1
+        ta = a0 + i * d: tb = ta + d
+        p1x = cx + r * Cos(ta) - kf * r * Sin(ta): p1y = cy + r * Sin(ta) + kf * r * Cos(ta)
+        p3x = cx + r * Cos(tb): p3y = cy + r * Sin(tb)
+        p2x = p3x + kf * r * Sin(tb): p2y = p3y - kf * r * Cos(tb)
+        If i = 0 Then
+            p1x = p1x + (s0x - (cx + r * Cos(ta))): p1y = p1y + (s0y - (cy + r * Sin(ta)))
+        End If
+        If i = ns - 1 Then
+            ex = s1x - p3x: ey = s1y - p3y
+            p2x = p2x + ex: p2y = p2y + ey: p3x = s1x: p3y = s1y
+        End If
+        RdAdd 2, p3x, p3y, p1x, p1y, p2x, p2y
+    Next
+    RdArcoNaPeca = True
+End Function
+
+' círculo/arco completo a partir do ângulo a0 (usado para círculo inteiro)
+Private Sub RdArco(ByVal cx As Double, ByVal cy As Double, ByVal r As Double, ByVal a0 As Double, _
+                   ByVal sw As Double, ByVal inicio As Boolean)
+    Dim ns As Long, d As Double, kf As Double, i As Long, ta As Double, tb As Double
+    ns = Int(Abs(sw) / (PI / 2) - 0.000000001) + 1
+    d = sw / ns: kf = 4 / 3 * Tan(d / 4)
+    If inicio Then RdAdd 0, cx + r * Cos(a0), cy + r * Sin(a0), 0, 0, 0, 0
+    For i = 0 To ns - 1
+        ta = a0 + i * d: tb = ta + d
+        RdAdd 2, cx + r * Cos(tb), cy + r * Sin(tb), _
+              cx + r * Cos(ta) - kf * r * Sin(ta), cy + r * Sin(ta) + kf * r * Cos(ta), _
+              cx + r * Cos(tb) + kf * r * Sin(tb), cy + r * Sin(tb) - kf * r * Cos(tb)
+    Next
+End Sub
+
+'--- ajuste de Bézier cúbica (Philip J. Schneider, Graphics Gems) ---
+' t1 = tangente de saída no início; t2 = tangente apontando para dentro no fim
+Private Sub RdFitCubica(x() As Double, y() As Double, ByVal a As Long, ByVal b As Long, _
+                        ByVal t1x As Double, ByVal t1y As Double, ByVal t2x As Double, ByVal t2y As Double, _
+                        ByVal prof As Long)
+    Dim n As Long, u() As Double, i As Long, it As Long, e As Double, sp As Long, d As Double
+    Dim b1x As Double, b1y As Double, b2x As Double, b2y As Double, tcx As Double, tcy As Double
+    n = b - a + 1
+    If n <= 2 Then
+        d = RdDist(x(a), y(a), x(b), y(b)) / 3
+        RdAdd 2, x(b), y(b), x(a) + t1x * d, y(a) + t1y * d, x(b) + t2x * d, y(b) + t2y * d
+        Exit Sub
+    End If
+    ReDim u(0 To n - 1)
+    For i = 1 To n - 1: u(i) = u(i - 1) + RdDist(x(a + i - 1), y(a + i - 1), x(a + i), y(a + i)): Next
+    If u(n - 1) > 0 Then
+        For i = 1 To n - 1: u(i) = u(i) / u(n - 1): Next
+    End If
+    RdGerarBez x, y, a, b, u, t1x, t1y, t2x, t2y, b1x, b1y, b2x, b2y
+    e = RdErroBez(x, y, a, b, u, b1x, b1y, b2x, b2y, sp)
+    If e < rdTol * rdTol Then RdAdd 2, x(b), y(b), b1x, b1y, b2x, b2y: Exit Sub
+    If e < (4 * rdTol) ^ 2 Then
+        For it = 1 To 6
+            RdReparam x, y, a, b, u, b1x, b1y, b2x, b2y
+            RdGerarBez x, y, a, b, u, t1x, t1y, t2x, t2y, b1x, b1y, b2x, b2y
+            e = RdErroBez(x, y, a, b, u, b1x, b1y, b2x, b2y, sp)
+            If e < rdTol * rdTol Then RdAdd 2, x(b), y(b), b1x, b1y, b2x, b2y: Exit Sub
+        Next
+    End If
+    If prof > 40 Or n < 4 Then RdAdd 2, x(b), y(b), b1x, b1y, b2x, b2y: Exit Sub
+    If sp < a + 1 Then sp = a + 1
+    If sp > b - 1 Then sp = b - 1
+    tcx = x(sp - 1) - x(sp + 1): tcy = y(sp - 1) - y(sp + 1)
+    RdNorm tcx, tcy
+    RdFitCubica x, y, a, sp, t1x, t1y, tcx, tcy, prof + 1
+    RdFitCubica x, y, sp, b, -tcx, -tcy, t2x, t2y, prof + 1
+End Sub
+
+Private Sub RdGerarBez(x() As Double, y() As Double, ByVal a As Long, ByVal b As Long, u() As Double, _
+                       ByVal t1x As Double, ByVal t1y As Double, ByVal t2x As Double, ByVal t2y As Double, _
+                       b1x As Double, b1y As Double, b2x As Double, b2y As Double)
+    Dim i As Long, t As Double, c00 As Double, c01 As Double, c11 As Double, x0 As Double, x1 As Double
+    Dim bb1 As Double, bb2 As Double, bb0 As Double, bb3 As Double, a1x As Double, a1y As Double, a2x As Double, a2y As Double
+    Dim tx As Double, ty As Double, det As Double, al1 As Double, al2 As Double, seg As Double
+    For i = 0 To b - a
+        t = u(i)
+        bb0 = (1 - t) ^ 3: bb1 = 3 * t * (1 - t) ^ 2: bb2 = 3 * t * t * (1 - t): bb3 = t ^ 3
+        a1x = t1x * bb1: a1y = t1y * bb1: a2x = t2x * bb2: a2y = t2y * bb2
+        c00 = c00 + a1x * a1x + a1y * a1y
+        c01 = c01 + a1x * a2x + a1y * a2y
+        c11 = c11 + a2x * a2x + a2y * a2y
+        tx = x(a + i) - (x(a) * (bb0 + bb1) + x(b) * (bb2 + bb3))
+        ty = y(a + i) - (y(a) * (bb0 + bb1) + y(b) * (bb2 + bb3))
+        x0 = x0 + a1x * tx + a1y * ty
+        x1 = x1 + a2x * tx + a2y * ty
+    Next
+    det = c00 * c11 - c01 * c01
+    If Abs(det) > 1E-12 Then
+        al1 = (x0 * c11 - x1 * c01) / det
+        al2 = (c00 * x1 - c01 * x0) / det
+    End If
+    seg = RdDist(x(a), y(a), x(b), y(b))
+    If al1 < 0.000001 * seg Or al2 < 0.000001 * seg Then al1 = seg / 3: al2 = seg / 3
+    b1x = x(a) + t1x * al1: b1y = y(a) + t1y * al1
+    b2x = x(b) + t2x * al2: b2y = y(b) + t2y * al2
+End Sub
+
+Private Function RdErroBez(x() As Double, y() As Double, ByVal a As Long, ByVal b As Long, u() As Double, _
+                           ByVal b1x As Double, ByVal b1y As Double, ByVal b2x As Double, ByVal b2y As Double, _
+                           sp As Long) As Double
+    Dim i As Long, t As Double, v As Double, qx As Double, qy As Double, d As Double, m As Double
+    sp = (a + b) \ 2
+    For i = 1 To b - a - 1
+        t = u(i): v = 1 - t
+        qx = v ^ 3 * x(a) + 3 * v * v * t * b1x + 3 * v * t * t * b2x + t ^ 3 * x(b)
+        qy = v ^ 3 * y(a) + 3 * v * v * t * b1y + 3 * v * t * t * b2y + t ^ 3 * y(b)
+        d = (qx - x(a + i)) ^ 2 + (qy - y(a + i)) ^ 2
+        If d >= m Then m = d: sp = a + i
+    Next
+    RdErroBez = m
+End Function
+
+Private Sub RdReparam(x() As Double, y() As Double, ByVal a As Long, ByVal b As Long, u() As Double, _
+                      ByVal b1x As Double, ByVal b1y As Double, ByVal b2x As Double, ByVal b2y As Double)
+    Dim i As Long, t As Double, v As Double, qx As Double, qy As Double
+    Dim q1x As Double, q1y As Double, q2x As Double, q2y As Double, num As Double, den As Double
+    Dim d0x As Double, d0y As Double, d1x As Double, d1y As Double, d2x As Double, d2y As Double
+    d0x = 3 * (b1x - x(a)): d0y = 3 * (b1y - y(a))
+    d1x = 3 * (b2x - b1x): d1y = 3 * (b2y - b1y)
+    d2x = 3 * (x(b) - b2x): d2y = 3 * (y(b) - b2y)
+    For i = 0 To b - a
+        t = u(i): v = 1 - t
+        qx = v ^ 3 * x(a) + 3 * v * v * t * b1x + 3 * v * t * t * b2x + t ^ 3 * x(b)
+        qy = v ^ 3 * y(a) + 3 * v * v * t * b1y + 3 * v * t * t * b2y + t ^ 3 * y(b)
+        q1x = v * v * d0x + 2 * v * t * d1x + t * t * d2x
+        q1y = v * v * d0y + 2 * v * t * d1y + t * t * d2y
+        q2x = v * 2 * (d1x - d0x) + t * 2 * (d2x - d1x)
+        q2y = v * 2 * (d1y - d0y) + t * 2 * (d2y - d1y)
+        num = (qx - x(a + i)) * q1x + (qy - y(a + i)) * q1y
+        den = q1x * q1x + q1y * q1y + (qx - x(a + i)) * q2x + (qy - y(a + i)) * q2y
+        If Abs(den) > 1E-12 Then u(i) = t - num / den
+    Next
 End Sub
