@@ -128,3 +128,5 @@ icones/m_tempo.bmp
 icones/m_tempo.ico
 icones/m_trocar.bmp
 icones/m_trocar.ico
+icones/m_vetorizar.bmp
+icones/m_vetorizar.ico

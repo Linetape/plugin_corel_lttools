@@ -17,7 +17,7 @@ Attribute VB_Name = "LTTools"
 Option Explicit
 
 Private Const TITULO As String = "LT Tools"
-Public Const LT_VERSAO As String = "2.6"
+Public Const LT_VERSAO As String = "2.7"
 Private Const PI As Double = 3.14159265358979
 Private Const AMOSTRAS As Long = 12      ' pontos por segmento de curva (precisão)
 
@@ -175,18 +175,19 @@ End Sub
 
 Public Sub LT_Edicao()
     Select Case AbrirMenu("Edição de objetos", _
-        Array("Definir tamanho exato", "Distribuir com espaçamento", "Objetos ao longo da curva", _
-              "Trocar objetos pelo modelo", "Espelhar por linha guia", "Medir ângulo da linha", _
-              "Arredondar cantos", "Separar curvas mantendo furos"), _
-        Array("tamanho", "distribuir", "aolongo", "trocar", "espelhar", "angulo", "arredondar", "separar"))
-        Case 1: LT_DefinirTamanho
-        Case 2: LT_DistribuirEspaco
-        Case 3: LT_ObjetosAoLongoCurva
-        Case 4: LT_TrocarObjetos
-        Case 5: LT_EspelharPorLinha
-        Case 6: LT_AnguloLinha
-        Case 7: LT_ArredondarCantos
-        Case 8: LT_SepararInteligente
+        Array("Vetorizar imagem (alta qualidade)", "Definir tamanho exato", "Distribuir com espaçamento", _
+              "Objetos ao longo da curva", "Trocar objetos pelo modelo", "Espelhar por linha guia", _
+              "Medir ângulo da linha", "Arredondar cantos", "Separar curvas mantendo furos"), _
+        Array("vetorizar", "tamanho", "distribuir", "aolongo", "trocar", "espelhar", "angulo", "arredondar", "separar"))
+        Case 1: LT_Vetorizar
+        Case 2: LT_DefinirTamanho
+        Case 3: LT_DistribuirEspaco
+        Case 4: LT_ObjetosAoLongoCurva
+        Case 5: LT_TrocarObjetos
+        Case 6: LT_EspelharPorLinha
+        Case 7: LT_AnguloLinha
+        Case 8: LT_ArredondarCantos
+        Case 9: LT_SepararInteligente
     End Select
 End Sub
 
@@ -3597,4 +3598,162 @@ Private Sub NzAplicar()
             nzShp(i).Move ox + nzX(i) * nzRes - rsXm(id), oy + nzY(i) * nzRes - rsYm(id)
         End If
     Next
+End Sub
+
+'==============================================================================
+'  VETORIZAR IMAGEM (PowerTRACE do CorelDRAW, com ajustes de alta qualidade)
+'  Opcional: amplia a imagem antes de vetorizar (curvas mais lisas) e deixa o
+'  resultado pronto para corte (só contornos no estilo "corte").
+'==============================================================================
+Public Sub LT_Vetorizar()
+    Dim imgs As New Collection, s As Shape, alvo As Shape, ts As Object, res As Object
+    Dim tipo As Long, fator As Long, cores As Long, k As Long, nImg As Long
+    Dim curvas As Long, nos As Long, w As Long, h As Long, msg As String
+    If Not TemSelecao() Then Exit Sub
+    If Not gConfig Then
+        For Each s In ActiveSelectionRange
+            If s.Type = cdrBitmapShape Then imgs.Add s
+        Next
+        If imgs.Count = 0 Then
+            MsgBox "Selecione uma imagem (bitmap) para vetorizar." & vbCr & _
+                   "Dica: importe a foto/logo com Ctrl+I e selecione-a.", vbExclamation, TITULO
+            Exit Sub
+        End If
+    End If
+    DlgNovo "Vetorizar imagem", "Converte a imagem em curvas (PowerTRACE). Para mais qualidade, use Ampliar 2x ou 3x e Detalhe alto."
+    DlgLista "Tipo de imagem", "Foto - alta qualidade|Logotipo|Logotipo detalhado|Clipart / ilustração|Arte em traço (preto e branco)|Linha central - técnico|Linha central - desenho", 2
+    DlgNum "Detalhe (%)", 80
+    DlgNum "Suavização (%)", 25
+    DlgNum "Suavizar cantos (%)", 0
+    DlgNum "Número de cores (0 = automático)", 0
+    DlgLista "Ampliar antes (curvas + lisas)", "Não ampliar|2x|3x|4x", 2
+    DlgSim "Remover fundo", 1
+    DlgSim "Remover a cor do fundo da imagem toda", 0
+    DlgSim "Mesclar cores vizinhas parecidas", 1
+    DlgSim "Remover sobreposição (melhor para corte)", 1
+    DlgSim "Agrupar por cor", 1
+    DlgLista "Resultado", "Preenchido (cores)|Só contornos para corte (estilo corte)", 1
+    DlgSim "Apagar a imagem original", 0
+    DlgSim "Abrir o PowerTRACE para ajuste fino antes de aplicar", 0
+    If Not DlgMostrar() Then Exit Sub
+
+    Select Case CLng(DV(1))
+        Case 2: tipo = cdrTraceLogo
+        Case 3: tipo = cdrTraceDetailedLogo
+        Case 4: tipo = cdrTraceClipart
+        Case 5: tipo = cdrTraceLineArt
+        Case 6: tipo = cdrTraceTechnical
+        Case 7: tipo = cdrTraceLineDrawing
+        Case Else: tipo = cdrTraceHighQualityImage
+    End Select
+    fator = CLng(DV(6)): If fator < 1 Then fator = 1
+    cores = CLng(DV(5))
+
+    If Not Iniciar("Vetorizar imagem") Then Exit Sub
+    Optimization = False                  ' o PowerTRACE precisa da tela ativa
+    On Error GoTo Erro
+    For k = 1 To imgs.Count
+        Set s = imgs(k)
+        Set alvo = s
+        ' 1) cópia ampliada (o PowerTRACE gera curvas mais lisas em imagens maiores)
+        If fator > 1 Then
+            w = s.Bitmap.SizeWidth * fator: h = s.Bitmap.SizeHeight * fator
+            Do While (w > 8000 Or h > 8000) And fator > 1    ' limite de memória
+                fator = fator - 1
+                w = s.Bitmap.SizeWidth * fator: h = s.Bitmap.SizeHeight * fator
+            Loop
+            If fator > 1 Then
+                Set alvo = s.Duplicate(0, 0)
+                alvo.Bitmap.Resample w, h, True, s.Bitmap.ResolutionX * fator, s.Bitmap.ResolutionY * fator
+            End If
+        End If
+        ' 2) PowerTRACE
+        Set ts = alvo.Bitmap.Trace(tipo)
+        ' a faixa de cada ajuste muda conforme a imagem: os campos são em %
+        AjustarFaixa ts, "DetailLevel", DV(2), 1
+        AjustarFaixa ts, "Smoothing", DV(3), 0
+        AjustarFaixa ts, "CornerSmoothness", DV(4), 0
+        If cores > 0 Then
+            On Error Resume Next
+            ts.ColorCount = cores
+            On Error GoTo Erro
+        End If
+        ts.RemoveBackground = (DV(7) <> 0)
+        ts.RemoveEntireBackColor = (DV(8) <> 0)
+        ts.MergeAdjacentObjects = (DV(9) <> 0)
+        ts.RemoveOverlap = (DV(10) <> 0)
+        ts.GroupObjectsByColor = (DV(11) <> 0)
+        ts.DeleteOriginalObject = False
+        If DV(15) <> 0 Then
+            If Not ts.ShowDialog() Then          ' cancelado no PowerTRACE
+                If Not alvo Is s Then alvo.Delete
+                GoTo Proxima
+            End If
+        End If
+        curvas = curvas + ts.CurveCount
+        nos = nos + ts.NodeCount
+        Set res = ts.Finish
+        If Not alvo Is s Then alvo.Delete
+        ' 3) só contornos para corte
+        If CLng(DV(12)) = 2 And Not res Is Nothing Then
+            Dim r As Shape
+            For Each r In res
+                ParaCorte r
+            Next
+        End If
+        If DV(13) <> 0 Then s.Delete
+        nImg = nImg + 1
+Proxima:
+    Next
+    Finalizar
+    msg = "Vetorizado: " & nImg & " imagem(ns)."
+    If curvas > 0 Then msg = msg & vbCr & curvas & " curvas, " & nos & " nós."
+    If DV(13) = 0 And nImg > 0 Then msg = msg & vbCr & vbCr & "O resultado ficou por cima da imagem original."
+    MsgBox msg, vbInformation, TITULO
+    Exit Sub
+Erro:
+    If Err.Number = 438 Or InStr(1, Err.Description, "Trace", vbTextCompare) > 0 Then
+        Err.Description = Err.Description & vbCr & "(o PowerTRACE precisa estar instalado no CorelDRAW)"
+    End If
+    If Not alvo Is Nothing And Not s Is Nothing Then
+        If Not alvo Is s Then
+            Dim d As String: d = Err.Description
+            On Error Resume Next
+            alvo.Delete                      ' tira a cópia ampliada
+            On Error GoTo 0
+            Err.Description = d
+        End If
+    End If
+    Falha
+End Sub
+
+' pct (0 a 100) da faixa aceita pelo PowerTRACE para esta imagem
+Private Sub AjustarFaixa(ts As Object, ByVal prop As String, ByVal pct As Double, ByVal minimo As Long)
+    Dim lo As Long, hi As Long, md As Long
+    If pct < 0 Then pct = 0
+    If pct > 100 Then pct = 100
+    lo = minimo: hi = 1000
+    On Error Resume Next
+    Do While lo < hi                          ' maior valor aceito
+        md = (lo + hi + 1) \ 2
+        Err.Clear
+        CallByName ts, prop, VbLet, md
+        If Err.Number = 0 Then lo = md Else hi = md - 1
+    Loop
+    Err.Clear
+    CallByName ts, prop, VbLet, minimo + CLng((lo - minimo) * pct / 100)
+    Err.Clear
+End Sub
+
+Private Sub ParaCorte(s As Shape)
+    Dim f As Shape
+    If s.Type = cdrGroupShape Then
+        For Each f In s.Shapes
+            ParaCorte f
+        Next
+    Else
+        On Error Resume Next
+        s.Fill.ApplyNoFill
+        Estilo s, "corte"
+    End If
 End Sub

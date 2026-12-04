@@ -1,7 +1,7 @@
 from PIL import Image, ImageDraw, ImageFont
 import math, os
 
-OUT = "/home/claude/pacote/LTTools/icones"
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "icones")
 os.makedirs(OUT, exist_ok=True)
 S = 128
 INK = (45, 45, 55, 255)
@@ -419,6 +419,16 @@ def _(d):
     d.polygon([(82, 116), (120, 116), (120, 78)], fill=BEI, outline=INK); line(d, [(82, 116), (120, 116), (120, 78), (82, 116)], w=5)
     d.arc([60, 30, 100, 70], 120, 300, fill=RED, width=6)
 
+@icon("vetorizar")
+def _(d):
+    # metade pixelada (bitmap) -> metade em curva (vetor)
+    px = [(0,3),(1,2),(1,3),(2,1),(2,2),(2,3),(3,1),(3,2),(3,3),(1,4),(2,4),(3,4)]
+    for (cx, cy) in px:
+        d.rectangle([8 + cx*13, 20 + cy*16, 8 + cx*13 + 12, 20 + cy*16 + 15], fill=(120, 120, 135, 255))
+    arrow(d, 58, 64, 76, 64, c=RED, w=6, h=12)
+    curve(d, (78, 110), (80, 30), (118, 30), (120, 110), c=BLU, w=7)
+    node(d, 78, 110); node(d, 120, 110); node(d, 99, 50, c=MAG)
+
 def salvar(name, f):
     im, d = new()
     f(d)
@@ -438,5 +448,5 @@ prev = Image.new("RGBA", (10 * 70, ((len(I) + 9) // 10) * 70), (240, 240, 240, 2
 for k, (n, f) in enumerate(I.items()):
     im = salvar(n, f)
     prev.paste(im.resize((48, 48), Image.LANCZOS), ((k % 10) * 70 + 11, (k // 10) * 70 + 11), im.resize((48, 48), Image.LANCZOS))
-prev.save("/home/claude/preview_icones.png")
+prev.save(os.path.join(OUT, "..", "ferramentas", "preview_icones.png"))
 print(len(I), "icones")
